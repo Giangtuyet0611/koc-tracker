@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KOC Tracker — TikTok • Facebook • Instagram</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="layout">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>KOC Tracker</h1>
+        <span>TikTok • Facebook • Instagram • CPM • D+3/D+7</span>
+      </div>
+
+      <div id="tokenBadge" class="token-badge">Đang kiểm tra Apify API...</div>
+
+      <div class="sidebar-actions">
+        <button class="btn-primary" onclick="openCampaignModal()">+ Tạo dự án mới</button>
+        <button class="btn-secondary" onclick="createDemoCampaign()">Tạo dự án mẫu (Demo)</button>
+      </div>
+
+      <div class="muted" style="text-transform:uppercase;letter-spacing:0.5px;">Danh sách dự án</div>
+      <div id="campaignList" class="campaign-list"></div>
+    </aside>
+
+    <!-- Main Dashboard -->
+    <main class="main">
+      <div id="emptyMain" class="empty-state">
+        <h2>Chào mừng đến với KOC Campaign Tracker</h2>
+        <p style="margin:10px 0 20px;">
+          Tạo một dự án mới ở cột bên trái (hoặc bấm <b>Tạo dự án mẫu (Demo)</b> để xem trước Dashboard tổng, CPM và bảng D+3 / D+7).
+        </p>
+      </div>
+
+      <div id="dashboardContent" style="display:none;">
+        <!-- Header -->
+        <div class="topbar">
+          <div>
+            <h2 id="campTitle">Tên dự án</h2>
+            <p id="campDesc"></p>
+          </div>
+          <div class="topbar-actions">
+            <button class="btn-secondary" onclick="syncAllPosts()" id="syncAllBtn">↻ Cập nhật tất cả (Apify)</button>
+            <button class="btn-success" onclick="exportExcel()">⬇ Xuất Excel (.xlsx)</button>
+            <button class="btn-danger" onclick="deleteCurrentCampaign()">Xóa dự án</button>
+          </div>
+        </div>
+
+        <!-- Main KPI Totals -->
+        <section class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Total Views</div>
+            <div class="kpi-value" id="kpiViews">0</div>
+            <div class="kpi-sub" id="kpiPosts">0 bài đăng</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Total Engagement</div>
+            <div class="kpi-value" id="kpiEng">0</div>
+            <div class="kpi-sub" id="kpiEr">Avg ER: 0%</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Tổng Chi Phí Booking</div>
+            <div class="kpi-value" id="kpiCost">0 đ</div>
+            <div class="kpi-sub" id="kpiBreakdown">Like / Cmt / Share / Save</div>
+          </div>
+          <div class="kpi-card highlight">
+            <div class="kpi-label">Blended CPM (VNĐ / 1K Views)</div>
+            <div class="kpi-value" id="kpiCpm">0 đ</div>
+            <div class="kpi-sub" id="kpiSnapshots">D+3: 0 | D+7: 0 bài đã chốt</div>
+          </div>
+        </section>
+
+        <!-- Middle: Paste Link + Platform/Chart -->
+        <section class="mid-grid">
+          <div class="card">
+            <h3>Dán link bài đăng hoặc kênh KOC (TikTok / Facebook / Instagram)</h3>
+            <textarea
+              id="pasteLinks"
+              rows="4"
+              placeholder="Dán mỗi dòng 1 link (có thể thêm chi phí sau dấu |):&#10;https://www.tiktok.com/@koc/video/123456 | 3000000&#10;https://www.instagram.com/reel/abc123/ | 2500000&#10;https://www.facebook.com/reel/987654 | 4000000"
+            ></textarea>
+            <div class="paste-controls">
+              <input type="number" id="defaultCost" placeholder="Chi phí mặc định (VNĐ)" min="0" step="100000" />
+              <button class="btn-primary" id="addPostsBtn" onclick="addPosts()">+ Thêm & Kéo dữ liệu</button>
+            </div>
+            <p class="muted" style="margin-top:8px;">
+              Hệ thống tự nhận diện nền tảng TikTok / FB / IG, tự tính CPM và tự động chốt mốc D+3 (+72h), D+7 (+168h).
+            </p>
+          </div>
+
+          <div class="card">
+            <h3>Tổng quan theo Nền tảng & So sánh D+3 / D+7</h3>
+            <div class="platform-grid" id="platformGrid"></div>
+            <div style="height:170px;">
+              <canvas id="milestoneChart"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <!-- Bottom: D+3 & D+7 Detailed Table -->
+        <section class="card">
+          <div class="table-header">
+            <h3>Thống kê chi tiết bài đăng — Mốc D+3 & D+7</h3>
+            <div class="filter-pills">
+              <button class="pill active" onclick="setPlatformFilter('all', this)">Tất cả</button>
+              <button class="pill" onclick="setPlatformFilter('tiktok', this)">TikTok</button>
+              <button class="pill" onclick="setPlatformFilter('facebook', this)">Facebook</button>
+              <button class="pill" onclick="setPlatformFilter('instagram', this)">Instagram</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Nền tảng</th>
+                  <th>KOC / Bài đăng</th>
+                  <th>Chi phí & CPM</th>
+                  <th>Hiện tại</th>
+                  <th>Mốc D+3</th>
+                  <th>Mốc D+7</th>
+                  <th>Tăng trưởng<br/>(D3 → D7)</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="postsTbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Create Campaign Modal -->
+  <div id="campaignModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>Tạo dự án (Campaign) mới</h3>
+      <div class="form-group">
+        <label>Tên dự án *</label>
+        <input type="text" id="newCampName" placeholder="VD: Booking KOC Mùa Cưới T12" />
+      </div>
+      <div class="form-group">
+        <label>Mô tả ngắn</label>
+        <input type="text" id="newCampDesc" placeholder="VD: Theo dõi 30 bài TikTok + IG + FB" />
+      </div>
+      <div class="form-group">
+        <label>Ngân sách dự kiến (VNĐ)</label>
+        <input type="number" id="newCampBudget" value="0" min="0" step="500000" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeCampaignModal()">Hủy</button>
+        <button class="btn-primary" onclick="submitCampaign()">Tạo dự án</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Post Modal -->
+  <div id="editModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>Chỉnh sửa bài đăng / Nhập số liệu thủ công</h3>
+      <input type="hidden" id="editPostId" />
+      <div class="form-row">
+        <div class="form-group">
+          <label>Tên KOC</label>
+          <input type="text" id="editKocName" />
+        </div>
+        <div class="form-group">
+          <label>Chi phí booking (VNĐ)</label>
+          <input type="number" id="editCost" min="0" step="100000" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Ngày đăng (YYYY-MM-DD)</label>
+          <input type="date" id="editPubDate" />
+        </div>
+        <div class="form-group">
+          <label>Views hiện tại</label>
+          <input type="number" id="editViews" min="0" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Likes</label>
+          <input type="number" id="editLikes" min="0" />
+        </div>
+        <div class="form-group">
+          <label>Comments</label>
+          <input type="number" id="editComments" min="0" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Shares</label>
+          <input type="number" id="editShares" min="0" />
+        </div>
+        <div class="form-group">
+          <label>Saves</label>
+          <input type="number" id="editSaves" min="0" />
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeEditModal()">Hủy</button>
+        <button class="btn-primary" onclick="submitEditPost()">Lưu thay đổi</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
