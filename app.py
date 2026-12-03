@@ -155,13 +155,15 @@ async def add_posts(campaign_id: int, payload: PostBatchAdd):
         raise HTTPException(status_code=404, detail="Không tìm thấy dự án.")
 
     created = []
-    for item in payload.items:
+    for idx, item in enumerate(payload.items):
         url = item.url.strip()
         if not url:
             continue
         platform = detect_platform(url)
 
         if payload.fetch_now and (APIFY_TOKEN or platform == "tiktok"):
+            if idx > 0 and not APIFY_TOKEN and platform == "tiktok":
+                await asyncio.sleep(1.5)  # Tránh vượt giới hạn 1 req/giây của TikWM Free API
             try:
                 metrics = await asyncio.to_thread(fetch_url_metrics, url)
                 post = db.create_post(

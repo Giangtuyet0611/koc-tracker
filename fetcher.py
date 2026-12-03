@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 from urllib.parse import urlparse
@@ -139,31 +140,20 @@ def _normalize_facebook(item: Dict[str, Any], fallback_url: str) -> Dict[str, An
     }
 
 
-def _fetch_tiktok_free_tikwm(url: str) -> Dict[str, Any]:
-    """
-    Gọi Free Public API (tikwm.com) cho link video TikTok — không cần API key.
-    Giới hạn khoảng 1 request/giây.
-    """
-    resp = requests.get(
-        "https://www.tikwm.com/api/",
-        params={"url": url},
-        headers={"User-Agent": "Mozilla/5.0"},
-        timeout=30,
-    )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"TikWM HTTP {resp.status_code}")
-    payload = resp.json()
-    if payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
-        msg = payload.get("msg") or "Không lấy được dữ liệu từ TikWM (chỉ hỗ trợ link video TikTok công khai)."
-        raise RuntimeError(msg)
-
-    d = payload["data"]
+def _parse_tikwm_video_data(d: Dict[str, Any], fallback_url: str) -> Dict[str, Any]:
     author = d.get("author") or {}
+    handle = str(author.get("unique_id") or "").strip().lstrip("@")
+    vid_id = str(d.get("video_id") or d.get("id") or "").strip()
+    video_url = (
+        f"https://www.tiktok.com/@{handle}/video/{vid_id}"
+        if handle and vid_id and "/video/" not in fallback_url
+        else fallback_url
+    )
     return {
         "platform": "tiktok",
-        "url": url,
+        "url": video_url,
         "koc_name": str(author.get("nickname") or "").strip(),
-        "koc_handle": str(author.get("unique_id") or "").strip().lstrip("@"),
+        "koc_handle": handle,
         "koc_followers": 0,
         "caption": str(d.get("title") or "").strip()[:300],
         "published_at": _to_iso(d.get("create_time")),
@@ -173,6 +163,63 @@ def _fetch_tiktok_free_tikwm(url: str) -> Dict[str, Any]:
         "shares": _safe_int(d.get("share_count")),
         "saves": _safe_int(d.get("collect_count")),
     }
+
+
+def _fetch_tiktok_free_tikwm(url: str) -> Dict[str, Any]:
+    """
+    Gọi Free Public API (tikwm.com) cho link video HOẶC link kênh TikTok — không cần API key.
+    Tự động retry nếu dính giới hạn 1 request/giây.
+    """
+    is_video = (
+        "/video/" in url
+        or "/photo/" in url
+        or "vt.tiktok.com" in url
+        or "vm.tiktok.com" in url
+    )
+
+    for attempt in range(3):
+        if is_video:
+            resp = requests.get(
+                "https://www.tikwm.com/api/",
+                params={"url": url},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=30,
+            )
+        else:
+            # Nếu dán link kênh (@username) -> lấy bài đăng mới nhất của kênh
+            path_parts = [p for p in urlparse(url).path.split("/") if p]
+            handle = path_parts[0].lstrip("@") if path_parts else ""
+            if not handle:
+                raise RuntimeError("Link TikTok không hợp lệ (hãy dán link video hoặc link kênh @username).")
+            resp = requests.get(
+                "https://www.tikwm.com/api/user/posts",
+                params={"unique_id": handle, "count": 1},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=30,
+            )
+
+        if resp.status_code >= 400:
+            raise RuntimeError(f"TikWM HTTP {resp.status_code}")
+
+        payload = resp.json()
+        msg = str(payload.get("msg") or "")
+        if payload.get("code") != 0 and ("limit" in msg.lower() or "frequent" in msg.lower()) and attempt < 2:
+            time.sleep(1.8)
+            continue
+
+        if payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+            raise RuntimeError(msg or "Không lấy được dữ liệu từ TikWM (hãy kiểm tra link TikTok công khai).")
+
+        data = payload["data"]
+        if is_video:
+            return _parse_tikwm_video_data(data, url)
+
+        videos = data.get("videos") or []
+        if not videos:
+            raise RuntimeError("Kênh TikTok này chưa có video công khai nào.")
+        return _parse_tikwm_video_data(videos[0], url)
+
+    raise RuntimeError("TikWM đang giới hạn tốc độ (1 link/giây), vui lòng bấm Sync lại sau vài giây.")
 
 
 def fetch_url_metrics(url: str, apify_token: str = "") -> Dict[str, Any]:
