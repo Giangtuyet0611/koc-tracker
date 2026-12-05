@@ -117,6 +117,7 @@ def get_config():
     return {
         "has_apify_token": bool(APIFY_TOKEN),
         "auto_sync_interval_hours": AUTO_SYNC_INTERVAL_HOURS,
+        "is_persistent_db": db.is_postgres,
     }
 
 

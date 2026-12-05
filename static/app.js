@@ -35,13 +35,14 @@ async function api(url, options = {}) {
 async function loadConfig() {
   const cfg = await api("/api/config");
   const badge = document.getElementById("tokenBadge");
-  if (cfg.has_apify_token) {
-    badge.className = "token-badge ok";
-    badge.textContent = "✓ Apify API đã kết nối (TikTok • FB • IG)";
-  } else {
-    badge.className = "token-badge ok";
-    badge.textContent = "✓ TikTok Free API (TikWM) sẵn sàng • Thêm APIFY_TOKEN cho FB/IG";
-  }
+  const apiText = cfg.has_apify_token
+    ? "✓ Apify API: TikTok • FB • IG"
+    : "✓ TikTok Free API (TikWM) sẵn sàng";
+  const dbText = cfg.is_persistent_db
+    ? "✓ Lưu vĩnh viễn (PostgreSQL)"
+    : "⚠ SQLite tạm (gắn DATABASE_URL để lưu vĩnh viễn)";
+  badge.className = cfg.is_persistent_db ? "token-badge ok" : "token-badge warn";
+  badge.innerHTML = `<div>${apiText}</div><div style="margin-top:4px;">${dbText}</div>`;
 }
 
 async function loadCampaigns(selectId = null) {
@@ -54,12 +55,15 @@ async function loadCampaigns(selectId = null) {
     document.getElementById("emptyMain").style.display = "block";
     document.getElementById("dashboardContent").style.display = "none";
     currentCampaignId = null;
+    localStorage.removeItem("koc_last_campaign_id");
     return;
   }
 
-  const targetId = selectId || currentCampaignId || campaigns[0].id;
+  const savedId = Number(localStorage.getItem("koc_last_campaign_id") || 0);
+  const targetId = selectId || currentCampaignId || savedId || campaigns[0].id;
   const exists = campaigns.some((c) => c.id === targetId);
   currentCampaignId = exists ? targetId : campaigns[0].id;
+  localStorage.setItem("koc_last_campaign_id", String(currentCampaignId));
 
   campaigns.forEach((c) => {
     const div = document.createElement("div");

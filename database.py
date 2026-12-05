@@ -1,9 +1,10 @@
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from config import DATA_DIR, DB_PATH
+from config import DATA_DIR, DATABASE_URL, DB_PATH
 
 
 def utc_now_iso() -> str:
@@ -86,42 +87,96 @@ def enrich_post_dict(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class Database:
-    def __init__(self, db_path: Path = DB_PATH):
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    """
+    Hỗ trợ đồng thời:
+    - PostgreSQL lâu dài (khi có biến môi trường DATABASE_URL, VD: Neon.tech / Supabase)
+    - SQLite nội bộ (mặc định khi chạy trên máy cá nhân)
+    """
+
+    def __init__(self, db_path: Path = DB_PATH, database_url: str = DATABASE_URL):
+        self.database_url = (database_url or "").strip()
+        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
         self.db_path = db_path
+        if not self.is_postgres:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.is_postgres else query
+
+    @contextmanager
+    def _cursor(self) -> Iterator[Any]:
+        if self.is_postgres:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            conn = psycopg.connect(self.database_url, row_factory=dict_row)
+            try:
+                with conn.cursor() as cur:
+                    yield cur
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        else:
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            try:
+                cur = conn.cursor()
+                yield cur
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _fetchall(self, query: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
+        with self._cursor() as cur:
+            cur.execute(self._sql(query), params)
+            rows = cur.fetchall()
+            return [dict(r) for r in rows]
+
+    def _fetchone(self, query: str, params: Tuple[Any, ...] = ()) -> Optional[Dict[str, Any]]:
+        with self._cursor() as cur:
+            cur.execute(self._sql(query), params)
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def _execute(self, query: str, params: Tuple[Any, ...] = ()) -> None:
+        with self._cursor() as cur:
+            cur.execute(self._sql(query), params)
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
+        pk_def = "SERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        num_type = "DOUBLE PRECISION" if self.is_postgres else "REAL"
+        with self._cursor() as cur:
+            cur.execute(
+                f"""
                 CREATE TABLE IF NOT EXISTS campaigns (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id {pk_def},
                     name TEXT NOT NULL,
                     description TEXT DEFAULT '',
-                    budget_vnd REAL DEFAULT 0,
+                    budget_vnd {num_type} DEFAULT 0,
                     created_at TEXT NOT NULL
                 )
                 """
             )
-            conn.execute(
-                """
+            cur.execute(
+                f"""
                 CREATE TABLE IF NOT EXISTS posts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    campaign_id INTEGER NOT NULL,
+                    id {pk_def},
+                    campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
                     platform TEXT NOT NULL,
                     url TEXT NOT NULL,
                     koc_name TEXT DEFAULT '',
                     koc_handle TEXT DEFAULT '',
                     koc_followers INTEGER DEFAULT 0,
                     caption TEXT DEFAULT '',
-                    cost_vnd REAL DEFAULT 0,
+                    cost_vnd {num_type} DEFAULT 0,
                     published_at TEXT DEFAULT '',
                     views INTEGER DEFAULT 0,
                     likes INTEGER DEFAULT 0,
@@ -143,64 +198,51 @@ class Database:
                     last_synced_at TEXT DEFAULT '',
                     sync_status TEXT DEFAULT 'pending',
                     sync_error TEXT DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
+                    created_at TEXT NOT NULL
                 )
                 """
             )
-            conn.commit()
 
     # ---------- Campaigns ----------
     def list_campaigns(self) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT c.*,
-                       COUNT(p.id) AS post_count,
-                       COALESCE(SUM(p.views), 0) AS total_views,
-                       COALESCE(SUM(p.cost_vnd), 0) AS total_cost
-                FROM campaigns c
-                LEFT JOIN posts p ON p.campaign_id = c.id
-                GROUP BY c.id
-                ORDER BY c.id DESC
-                """
-            ).fetchall()
-            return [dict(r) for r in rows]
+        return self._fetchall(
+            """
+            SELECT c.id, c.name, c.description, c.budget_vnd, c.created_at,
+                   COUNT(p.id) AS post_count,
+                   COALESCE(SUM(p.views), 0) AS total_views,
+                   COALESCE(SUM(p.cost_vnd), 0) AS total_cost
+            FROM campaigns c
+            LEFT JOIN posts p ON p.campaign_id = c.id
+            GROUP BY c.id, c.name, c.description, c.budget_vnd, c.created_at
+            ORDER BY c.id DESC
+            """
+        )
 
     def create_campaign(self, name: str, description: str = "", budget_vnd: float = 0) -> Dict[str, Any]:
         now = utc_now_iso()
-        with self._connect() as conn:
-            cur = conn.execute(
-                "INSERT INTO campaigns (name, description, budget_vnd, created_at) VALUES (?, ?, ?, ?)",
-                (name.strip(), description.strip(), float(budget_vnd or 0), now),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM campaigns WHERE id = ?", (cur.lastrowid,)).fetchone()
-            return dict(row)
+        row = self._fetchone(
+            "INSERT INTO campaigns (name, description, budget_vnd, created_at) VALUES (?, ?, ?, ?) RETURNING *",
+            (name.strip(), description.strip(), float(budget_vnd or 0), now),
+        )
+        return row or {}
 
     def get_campaign(self, campaign_id: int) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
-            return dict(row) if row else None
+        return self._fetchone("SELECT * FROM campaigns WHERE id = ?", (campaign_id,))
 
     def delete_campaign(self, campaign_id: int) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
-            conn.commit()
+        self._execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
 
     # ---------- Posts ----------
     def list_posts(self, campaign_id: int) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM posts WHERE campaign_id = ? ORDER BY id DESC",
-                (campaign_id,),
-            ).fetchall()
-            return [enrich_post_dict(dict(r)) for r in rows]
+        rows = self._fetchall(
+            "SELECT * FROM posts WHERE campaign_id = ? ORDER BY id DESC",
+            (campaign_id,),
+        )
+        return [enrich_post_dict(r) for r in rows]
 
     def get_post(self, post_id: int) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
-            return enrich_post_dict(dict(row)) if row else None
+        row = self._fetchone("SELECT * FROM posts WHERE id = ?", (post_id,))
+        return enrich_post_dict(row) if row else None
 
     def create_post(
         self,
@@ -222,43 +264,39 @@ class Database:
         sync_error: str = "",
     ) -> Dict[str, Any]:
         now = utc_now_iso()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO posts (
-                    campaign_id, platform, url, koc_name, koc_handle, koc_followers,
-                    caption, cost_vnd, published_at, views, likes, comments, shares, saves,
-                    last_synced_at, sync_status, sync_error, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    campaign_id,
-                    platform,
-                    url.strip(),
-                    koc_name,
-                    koc_handle,
-                    int(koc_followers or 0),
-                    caption,
-                    float(cost_vnd or 0),
-                    published_at,
-                    int(views or 0),
-                    int(likes or 0),
-                    int(comments or 0),
-                    int(shares or 0),
-                    int(saves or 0),
-                    now if sync_status == "ok" else "",
-                    sync_status,
-                    sync_error,
-                    now,
-                ),
-            )
-            conn.commit()
-            post_id = cur.lastrowid
-
-        # Kiểm tra tự động chốt D+3 / D+7 nếu bài đã qua mốc ngay lúc thêm
+        row = self._fetchone(
+            """
+            INSERT INTO posts (
+                campaign_id, platform, url, koc_name, koc_handle, koc_followers,
+                caption, cost_vnd, published_at, views, likes, comments, shares, saves,
+                last_synced_at, sync_status, sync_error, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (
+                campaign_id,
+                platform,
+                url.strip(),
+                koc_name,
+                koc_handle,
+                int(koc_followers or 0),
+                caption,
+                float(cost_vnd or 0),
+                published_at,
+                int(views or 0),
+                int(likes or 0),
+                int(comments or 0),
+                int(shares or 0),
+                int(saves or 0),
+                now if sync_status == "ok" else "",
+                sync_status,
+                sync_error,
+                now,
+            ),
+        )
+        post_id = int(row["id"])
         if sync_status == "ok":
             self.auto_lock_due_snapshots(post_id)
-
         return self.get_post(post_id)
 
     def update_post_metrics(
@@ -278,52 +316,48 @@ class Database:
         sync_error: str = "",
     ) -> Optional[Dict[str, Any]]:
         now = utc_now_iso()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE posts
-                SET koc_name = CASE WHEN ? != '' THEN ? ELSE koc_name END,
-                    koc_handle = CASE WHEN ? != '' THEN ? ELSE koc_handle END,
-                    koc_followers = CASE WHEN ? > 0 THEN ? ELSE koc_followers END,
-                    caption = CASE WHEN ? != '' THEN ? ELSE caption END,
-                    published_at = CASE WHEN ? != '' THEN ? ELSE published_at END,
-                    views = ?,
-                    likes = ?,
-                    comments = ?,
-                    shares = ?,
-                    saves = ?,
-                    last_synced_at = ?,
-                    sync_status = ?,
-                    sync_error = ?
-                WHERE id = ?
-                """,
-                (
-                    koc_name,
-                    koc_name,
-                    koc_handle,
-                    koc_handle,
-                    int(koc_followers or 0),
-                    int(koc_followers or 0),
-                    caption,
-                    caption,
-                    published_at,
-                    published_at,
-                    int(views or 0),
-                    int(likes or 0),
-                    int(comments or 0),
-                    int(shares or 0),
-                    int(saves or 0),
-                    now,
-                    sync_status,
-                    sync_error[:500],
-                    post_id,
-                ),
-            )
-            conn.commit()
-
+        self._execute(
+            """
+            UPDATE posts
+            SET koc_name = CASE WHEN ? != '' THEN ? ELSE koc_name END,
+                koc_handle = CASE WHEN ? != '' THEN ? ELSE koc_handle END,
+                koc_followers = CASE WHEN ? > 0 THEN ? ELSE koc_followers END,
+                caption = CASE WHEN ? != '' THEN ? ELSE caption END,
+                published_at = CASE WHEN ? != '' THEN ? ELSE published_at END,
+                views = ?,
+                likes = ?,
+                comments = ?,
+                shares = ?,
+                saves = ?,
+                last_synced_at = ?,
+                sync_status = ?,
+                sync_error = ?
+            WHERE id = ?
+            """,
+            (
+                koc_name,
+                koc_name,
+                koc_handle,
+                koc_handle,
+                int(koc_followers or 0),
+                int(koc_followers or 0),
+                caption,
+                caption,
+                published_at,
+                published_at,
+                int(views or 0),
+                int(likes or 0),
+                int(comments or 0),
+                int(shares or 0),
+                int(saves or 0),
+                now,
+                sync_status,
+                sync_error[:500],
+                post_id,
+            ),
+        )
         if sync_status == "ok":
             self.auto_lock_due_snapshots(post_id)
-
         return self.get_post(post_id)
 
     def update_post_manual(self, post_id: int, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -354,10 +388,8 @@ class Database:
             return self.get_post(post_id)
 
         set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
-        values = list(updates.values()) + [post_id]
-        with self._connect() as conn:
-            conn.execute(f"UPDATE posts SET {set_clause} WHERE id = ?", values)
-            conn.commit()
+        values = tuple(list(updates.values()) + [post_id])
+        self._execute(f"UPDATE posts SET {set_clause} WHERE id = ?", values)
         return self.get_post(post_id)
 
     def lock_snapshot(self, post_id: int, milestone: str) -> Optional[Dict[str, Any]]:
@@ -367,21 +399,19 @@ class Database:
             return None
         now = utc_now_iso()
         prefix = "d3" if milestone == "d3" else "d7"
-        with self._connect() as conn:
-            conn.execute(
-                f"""
-                UPDATE posts
-                SET {prefix}_views = views,
-                    {prefix}_likes = likes,
-                    {prefix}_comments = comments,
-                    {prefix}_shares = shares,
-                    {prefix}_saves = saves,
-                    {prefix}_captured_at = ?
-                WHERE id = ?
-                """,
-                (now, post_id),
-            )
-            conn.commit()
+        self._execute(
+            f"""
+            UPDATE posts
+            SET {prefix}_views = views,
+                {prefix}_likes = likes,
+                {prefix}_comments = comments,
+                {prefix}_shares = shares,
+                {prefix}_saves = saves,
+                {prefix}_captured_at = ?
+            WHERE id = ?
+            """,
+            (now, post_id),
+        )
         return self.get_post(post_id)
 
     def auto_lock_due_snapshots(self, post_id: int) -> None:
@@ -400,16 +430,12 @@ class Database:
             self.lock_snapshot(post_id, "d7")
 
     def get_posts_due_for_snapshot(self) -> List[Dict[str, Any]]:
-        """Tìm các bài đã đến hạn D+3 hoặc D+7 nhưng chưa chốt snapshot."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM posts WHERE d3_captured_at = '' OR d7_captured_at = ''"
-            ).fetchall()
-
+        rows = self._fetchall(
+            "SELECT * FROM posts WHERE d3_captured_at = '' OR d7_captured_at = ''"
+        )
         now = datetime.now(timezone.utc)
         due: List[Dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
+        for item in rows:
             pub_dt = _parse_dt(item.get("published_at") or "")
             if not pub_dt:
                 continue
@@ -421,9 +447,7 @@ class Database:
         return due
 
     def delete_post(self, post_id: int) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
-            conn.commit()
+        self._execute("DELETE FROM posts WHERE id = ?", (post_id,))
 
     def get_campaign_summary(self, campaign_id: int) -> Dict[str, Any]:
         posts = self.list_posts(campaign_id)

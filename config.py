@@ -9,6 +9,7 @@ DATA_DIR = BASE_DIR / "data"
 OUTPUT_DIR = BASE_DIR / "output"
 STATIC_DIR = BASE_DIR / "static"
 DB_PATH = DATA_DIR / "koc_tracker.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 APIFY_TOKEN = os.getenv("APIFY_TOKEN", "").strip()
 APIFY_TIKTOK_ACTOR = os.getenv("APIFY_TIKTOK_ACTOR", "clockworks~tiktok-scraper").strip()
